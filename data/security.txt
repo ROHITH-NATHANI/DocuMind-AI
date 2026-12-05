@@ -1,0 +1,2 @@
+FICTIONAL IT POLICY — demonstration only.
+Employees must enable multi-factor authentication for corporate accounts. Security incidents must be reported to the IT help desk within 24 hours. Password sharing is prohibited.

@@ -1,69 +1,55 @@
-import os
+import os,time
 import streamlit as st
 from dotenv import load_dotenv
-from src.documents import load_document, chunk_documents
+from src.ingest import make_chunks
 from src.retrieval import Retriever
-from src.rag import ask
+from src.generation import generate
 load_dotenv()
 st.set_page_config(page_title='DocuMind AI',page_icon='📚',layout='wide')
-st.title('DocuMind AI')
-st.caption('Ask questions about your documents • semantic search • source citations')
 @st.cache_resource
-def embedding_model():
+def encoder():
     from sentence_transformers import SentenceTransformer
-    return SentenceTransformer('sentence-transformers/all-MiniLM-L6-v2')
-for key,default in [('retriever',None),('messages',[]),('names',[])]:
-    if key not in st.session_state: st.session_state[key]=default
+    return SentenceTransformer(os.getenv('EMBED_MODEL','BAAI/bge-m3'))
+@st.cache_resource
+def reranker():
+    from sentence_transformers import CrossEncoder
+    return CrossEncoder(os.getenv('RERANK_MODEL','BAAI/bge-reranker-v2-m3'),max_length=512)
+st.title('DocuMind AI')
+st.caption('Document intelligence · Hybrid retrieval · Evidence-grounded answers')
 with st.sidebar:
-    st.header('Documents')
-    files=st.file_uploader('Upload documents',type=['pdf','docx','txt','md'],accept_multiple_files=True)
-    size=st.slider('Chunk size',200,1500,500,100)
-    overlap=st.slider('Chunk overlap',0,min(150,size-1),100,25)
+    st.header('Workspace')
+    provider=st.selectbox('Answer provider',['Groq','Gemini','Extractive'])
+    key=st.text_input('API key (optional if .env configured)',type='password') if provider!='Extractive' else None
+    mode=st.selectbox('Retrieval method',['hybrid','hybrid+rerank','dense','bm25'])
     k=st.slider('Retrieved passages',1,10,5)
-    threshold=st.slider('Minimum similarity',0.0,1.0,0.25,0.05)
-    api_key=st.text_input('Gemini API key (optional)',type='password',value=os.getenv('GEMINI_API_KEY',''))
-    model=st.text_input('Gemini model',os.getenv('GEMINI_MODEL','gemini-2.5-flash'))
-    st.caption('Without a key, the app returns retrieved passages. With a key, relevant passages and questions are sent to Google.')
-    if st.button('Process documents',type='primary',disabled=not files):
+    files=st.file_uploader('Upload documents',type=['pdf','docx','txt','png','jpg','jpeg'],accept_multiple_files=True)
+    if st.button('Build document index',type='primary',disabled=not files):
+        st.session_state.pop('index',None);st.session_state.pop('history',None)
         try:
-            with st.spinner('Extracting and indexing documents…'):
-                rows=[]
-                for f in files:
-                    rows.extend(load_document(f.name,f.getvalue()))
-                chunks=chunk_documents(rows,size,overlap)
-                index=Retriever(chunks,embedding_model())
-                st.session_state.update(retriever=index,messages=[],names=[f.name for f in files])
+            with st.spinner('Parsing and indexing documents…'):
+                chunks=make_chunks([(f.name,f.getvalue()) for f in files]);st.session_state.index=Retriever(chunks,encoder())
             st.success(f'Indexed {len(chunks)} passages')
-        except Exception as e:
-            st.error(f'Indexing failed: {e}. Previous index (if any) is unchanged.')
-    if st.session_state.retriever:
-        st.write('Indexed files:',', '.join(st.session_state.names))
-    if st.button('Clear session'):
-        st.session_state.update(retriever=None,messages=[],names=[])
-        st.rerun()
-    if st.session_state.messages:
-        st.download_button('Export chat','\n\n'.join(f'{m["role"]}: {m["text"]}' for m in st.session_state.messages),'chat.txt')
-
-def display(m):
-    with st.chat_message(m['role']):
-        st.markdown(m['text'])
-        if m.get('mode'): st.caption(m['mode'])
-        for i,(p,s) in enumerate(m.get('sources',[]),1):
-            with st.expander(f'[{i}] {p.source} — {p.location} (similarity {s:.2f})'):
-                st.write(p.text)
-for m in st.session_state.messages: display(m)
-if not st.session_state.retriever:
-    st.info('Upload and process documents to begin.')
-summary=st.button('Summarize key topics',disabled=not st.session_state.retriever)
-question=st.chat_input('Ask a question about your documents',disabled=not st.session_state.retriever)
-if summary: question='Summarize the key topics in the retrieved document excerpts.'
-if question:
-    user=dict(role='user',text=question)
-    st.session_state.messages.append(user); display(user)
+        except Exception as e: st.error(f'Indexing failed: {type(e).__name__}. Check format, dependencies and model downloads.')
+    if st.button('Clear workspace'):
+        st.session_state.pop('index',None);st.session_state.pop('history',None);st.rerun()
+    st.caption('Selected excerpts are sent to the chosen cloud LLM. Do not upload confidential material without permission.')
+if 'index' not in st.session_state:
+    st.info('Upload documents and build the index. First run downloads the pretrained models.')
+    st.stop()
+idx=st.session_state.index
+c1,c2,c3=st.columns(3)
+c1.metric('Passages',len(idx.chunks));c2.metric('Documents',len({c.source for c in idx.chunks.values()}));c3.metric('Retrieval',mode)
+question=st.text_input('Ask a question about your documents')
+if st.button('Ask',disabled=not question.strip()):
     try:
-        with st.spinner('Retrieving evidence…'):
-            answer=ask(st.session_state.retriever,question,api_key,model,k,threshold)
-        msg=dict(role='assistant',text=answer.text,sources=answer.sources,mode=answer.mode)
-    except Exception as e:
-        msg=dict(role='assistant',text=f'Answer generation failed ({type(e).__name__}: {e}). Check API key, model access, network or quota. You can remove the key to use retrieval-only mode.')
-    st.session_state.messages.append(msg); display(msg)
+        start=time.perf_counter()
+        hits=idx.search(question,mode,k,reranker() if mode=='hybrid+rerank' else None)
+        elapsed=time.perf_counter()-start
+        answer=generate(question,hits,provider,key or None)
+        st.session_state.setdefault('history',[]).append((question,answer,hits,elapsed,time.perf_counter()-start))
+    except Exception as e: st.error(f'Request failed: {type(e).__name__}. Check API key, model availability and network.')
+for q,a,hits,rt,total in reversed(st.session_state.get('history',[])):
+    st.subheader(q);st.write(a);st.caption(f'Retrieval {rt:.2f}s · Total {total:.2f}s')
+    with st.expander('Retrieved evidence'):
+        for i,c in enumerate(hits,1):
+            st.markdown(f'**[{i}] {c.source} — {"Page "+str(c.page) if c.page else "Page unavailable"}**');st.text(c.text)

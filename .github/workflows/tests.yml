@@ -1,4 +1,4 @@
-name: Tests
+name: Unit tests
 on: [push, pull_request]
 jobs:
   test:
@@ -8,5 +8,5 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - run: pip install -r requirements-dev.txt
+      - run: pip install pytest
       - run: python -m pytest -q
